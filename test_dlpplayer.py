@@ -506,6 +506,69 @@ class DownloadCommandTests(unittest.TestCase):
 
 
 class YtDlpCookieFallbackTests(unittest.TestCase):
+    def test_youtube_playback_selects_a_working_alternate_browser(self):
+        failure = SimpleNamespace(returncode=1, stderr="no formats")
+        success = SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        with patch.object(dlpplayer, "COOKIE_BROWSER", "firefox"), patch.object(
+            dlpplayer, "LAST_SUCCESSFUL_COOKIE_BROWSER", None
+        ), patch.object(
+            dlpplayer, "_cache_last_successful_cookie_browser"
+        ), patch.object(
+            dlpplayer.subprocess, "run", side_effect=[failure, success]
+        ) as run, patch.object(
+            dlpplayer,
+            "build_video_info_command",
+            return_value=[
+                "yt-dlp.exe",
+                "--cookies-from-browser",
+                "firefox",
+                "https://www.youtube.com/watch?v=video",
+            ],
+        ):
+            browser = dlpplayer._youtube_playback_cookie_browser(
+                "yt-dlp.exe",
+                "https://www.youtube.com/watch?v=video",
+                "node.exe",
+            )
+
+        attempted_browsers = [
+            call.args[0][call.args[0].index("--cookies-from-browser") + 1]
+            for call in run.call_args_list
+        ]
+        self.assertEqual(browser, "chrome")
+        self.assertEqual(attempted_browsers, ["firefox", "chrome"])
+
+    def test_youtube_playback_retries_without_cookies_after_browser_failures(self):
+        failure = SimpleNamespace(returncode=1, stderr="no formats")
+        success = SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        with patch.object(dlpplayer, "COOKIE_BROWSER", "firefox"), patch.object(
+            dlpplayer, "LAST_SUCCESSFUL_COOKIE_BROWSER", None
+        ), patch.object(
+            dlpplayer, "_cache_last_successful_cookie_browser"
+        ), patch.object(
+            dlpplayer.subprocess,
+            "run",
+            side_effect=[failure, failure, failure, failure, success],
+        ) as run, patch.object(
+            dlpplayer,
+            "build_video_info_command",
+            return_value=[
+                "yt-dlp.exe",
+                "--cookies-from-browser",
+                "firefox",
+                "https://www.youtube.com/watch?v=video",
+            ],
+        ):
+            browser = dlpplayer._youtube_playback_cookie_browser(
+                "yt-dlp.exe",
+                "https://www.youtube.com/watch?v=video",
+                "node.exe",
+            )
+
+        self.assertIsNone(browser)
+        final_command = run.call_args_list[-1].args[0]
+        self.assertNotIn("--cookies-from-browser", final_command)
+
     def test_retries_chrome_edge_firefox_then_brave(self):
         command = [
             "yt-dlp.exe",

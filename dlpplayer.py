@@ -1269,6 +1269,7 @@ def _run_ytdlp_with_browser_fallback(
     command: list[str],
     *,
     preferred_browser: str | None = None,
+    on_browser_success: Callable[[str], None] | None = None,
     **run_options: object,
 ) -> subprocess.CompletedProcess:
     try:
@@ -1319,6 +1320,8 @@ def _run_ytdlp_with_browser_fallback(
             first_result = result
         if result.returncode == 0:
             _cache_last_successful_cookie_browser(browser)
+            if on_browser_success is not None:
+                on_browser_success(browser)
             return result
         if (
             cached_browser_name is not None
@@ -1330,6 +1333,44 @@ def _run_ytdlp_with_browser_fallback(
             cached_browser_name = None
     assert first_result is not None
     return first_result
+
+
+def _youtube_playback_cookie_browser(
+    yt_dlp: str, url: str, node_runtime: str | None
+) -> str | None:
+    command = build_video_info_command(yt_dlp, url, node_runtime)
+    run_options = {
+        "capture_output": True,
+        "check": False,
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 45,
+    }
+    selected_browser: str | None = None
+
+    def remember_browser(browser: str) -> None:
+        nonlocal selected_browser
+        selected_browser = browser
+
+    result = _run_ytdlp_with_browser_fallback(
+        command,
+        on_browser_success=remember_browser,
+        **run_options,
+    )
+    if result.returncode == 0:
+        return selected_browser
+
+    cookie_index = command.index("--cookies-from-browser")
+    without_cookies = command[:cookie_index] + command[cookie_index + 2 :]
+    result = subprocess.run(without_cookies, **run_options)
+    if result.returncode == 0:
+        return None
+    raise RuntimeError(
+        result.stderr.strip()
+        or "yt-dlp could not resolve the YouTube video with available browser cookies."
+    )
 
 
 @dataclass(frozen=True)
@@ -2937,6 +2978,10 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
         tuple[int, VideoInfo | None, str | None]
     ] = queue.Queue()
     metadata_request = 0
+    youtube_playback_results: queue.Queue[
+        tuple[int, str, str, str | None, str | None]
+    ] = queue.Queue()
+    youtube_playback_request = 0
     playlist_results: queue.Queue[
         tuple[int, str, tuple[PlaylistEpisode, ...] | None, str | None]
     ] = queue.Queue()
@@ -3268,6 +3313,8 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
 
     def stop_playback() -> None:
         nonlocal radio_mix_request, radio_mix_url, radio_mix_loading, radio_mix_active
+        nonlocal youtube_playback_request
+        youtube_playback_request += 1
         had_playback = current_player is not None or radio_mix_active
         radio_mix_request += 1
         radio_mix_url = None
@@ -3467,8 +3514,16 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
                 f"mpv exited with code {player.returncode}; check its window for details."
             )
 
-    def start_playback(url: str, display_url: str) -> bool:
+    def start_playback(
+        url: str,
+        display_url: str,
+        prepared_cookie_browser: str | None = None,
+        browser_prepared: bool = False,
+    ) -> bool:
         nonlocal current_player, current_player_ipc_server, playlist_playing_url
+        nonlocal youtube_playback_request
+        if not browser_prepared:
+            youtube_playback_request += 1
         playlist_playing_url = None
         set_playback_lamp(None)
         clear_video_info()
@@ -3490,6 +3545,36 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
                 status.set(f"Could not play URL: {error}")
                 messagebox.showerror("Could not play URL", str(error), parent=root)
                 return False
+            if _youtube_playlist_url(url) is None and not browser_prepared:
+                request_id = youtube_playback_request
+                status.set("Checking YouTube browser cookies...")
+                root.update_idletasks()
+
+                def prepare_youtube_playback() -> None:
+                    try:
+                        browser = _youtube_playback_cookie_browser(
+                            yt_dlp, url, node_runtime
+                        )
+                        error_message = None
+                    except Exception as error:
+                        browser = None
+                        error_message = (
+                            str(error)
+                            or "yt-dlp could not resolve the YouTube video."
+                        )
+                    youtube_playback_results.put(
+                        (request_id, url, display_url, browser, error_message)
+                    )
+
+                threading.Thread(
+                    target=prepare_youtube_playback, daemon=True
+                ).start()
+                return True
+        cookie_browser = (
+            prepared_cookie_browser
+            if browser_prepared
+            else _usable_cookie_browser()
+        )
         if (
             (current_player is None or current_player.poll() is None)
             and current_player_ipc_server is not None
@@ -3506,7 +3591,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
                     current_player_ipc_server,
                     yt_dlp,
                     node_runtime,
-                    _usable_cookie_browser(),
+                    cookie_browser,
                 )
                 if mpv_available and not youtube_configured:
                     status.set(
@@ -3549,7 +3634,6 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
                     None, "DLPPLAYER_NODE", NODE_DEFAULT, "node"
                 )
             ipc_server = _mpv_ipc_server_path()
-            cookie_browser = _usable_cookie_browser()
             command = build_mpv_url_command(
                 mpv,
                 yt_dlp,
@@ -3593,6 +3677,32 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
         status.set("mpv started successfully; yt-dlp is resolving the stream.")
         root.after(2000, check_player, player)
         return True
+
+    def poll_youtube_playback_results() -> None:
+        while True:
+            try:
+                request_id, url, display_url, browser, error_message = (
+                    youtube_playback_results.get_nowait()
+                )
+            except queue.Empty:
+                break
+            if (
+                request_id != youtube_playback_request
+                or extract_http_url(url_entry.get()) != url
+            ):
+                continue
+            if error_message is not None:
+                status.set(f"Could not play URL: {error_message}")
+                continue
+            start_playback(
+                url,
+                display_url,
+                prepared_cookie_browser=browser,
+                browser_prepared=True,
+            )
+        root.after(100, poll_youtube_playback_results)
+
+    root.after(100, poll_youtube_playback_results)
 
     def start_playlist_playback(display_url: str, start_index: int = 0) -> None:
         nonlocal current_player, current_player_ipc_server, playlist_playing_url
