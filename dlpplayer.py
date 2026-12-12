@@ -2874,7 +2874,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
 
     drop_area = tk.Label(
         frame,
-        text="Drop local video, playlist, or URL here",
+        text="Drop local video, playlist, or URL anywhere in this window",
         relief="groove",
         borderwidth=2,
         font=("Segoe UI", 11),
@@ -4236,9 +4236,11 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
             play_local_files(paths)
         return "break"
 
-    for widget in (root, drop_area):
+    def register_drop_targets(widget: object) -> None:
         widget.drop_target_register(DND_ALL)
         widget.dnd_bind("<<Drop>>", on_drop)
+        for child in widget.winfo_children():
+            register_drop_targets(child)
 
     def play_entry() -> None:
         text = url_entry.get().strip()
@@ -4580,6 +4582,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
     _start_rpc_poller(root, rpc_requests, play_url, play_local_files)
     if initial_sources:
         root.after(0, _dispatch_open_sources, initial_sources, play_url, play_local_files)
+    register_drop_targets(root)
     root.mainloop()
     rpc_listener.close()
     if family == "AF_UNIX":
