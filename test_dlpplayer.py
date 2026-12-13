@@ -411,7 +411,7 @@ class YtDlpRuntimeCompatibilityTests(unittest.TestCase):
                     "_mpv_ipc_request",
                     return_value={"error": "success"},
                 ) as request:
-                    configured = dlpplayer._configure_mpv_for_youtube(
+                    configured = dlpplayer._configure_mpv_for_url(
                         r"\\.\pipe\test", yt_dlp, "node.exe"
                     )
 
@@ -422,6 +422,36 @@ class YtDlpRuntimeCompatibilityTests(unittest.TestCase):
                 if call.args[1][1] == "options/ytdl-raw-options"
             )
             self.assertNotIn("js-runtimes", raw_options)
+
+    def test_reconfigures_existing_mpv_for_non_youtube_urls(self):
+        with patch.object(
+            dlpplayer,
+            "_mpv_property_value",
+            side_effect=[{}, {"js-runtimes": "node:old.exe"}],
+        ):
+            with patch.object(
+                dlpplayer,
+                "_mpv_ipc_request",
+                return_value={"error": "success"},
+            ) as request:
+                configured = dlpplayer._configure_mpv_for_url(
+                    r"\\.\pipe\test", "yt-dlp.exe", cookie_browser="firefox"
+                )
+
+        self.assertTrue(configured)
+        options = {
+            call.args[1][1]: call.args[1][2]
+            for call in request.call_args_list
+        }
+        self.assertEqual(
+            options["options/script-opts"]["ytdl_hook-ytdl_path"],
+            "yt-dlp.exe",
+        )
+        self.assertEqual(options["options/ytdl-format"], VIDEO_FORMAT_DEFAULT)
+        self.assertEqual(
+            options["options/ytdl-raw-options"],
+            {"cookies-from-browser": "firefox"},
+        )
 
     def test_newer_ytdlp_keeps_supported_runtime_option(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1090,6 +1120,34 @@ class MpvUrlCommandTests(unittest.TestCase):
         self.assertIn(f"--ytdl-format={VIDEO_FORMAT_DEFAULT}", command)
         self.assertFalse(any("js-runtimes" in item for item in command))
 
+    def test_single_url_uses_direct_mpv_input_even_with_playlist_manifest(self):
+        url = "https://www.bilibili.com/video/BV123"
+        command = dlpplayer._build_mpv_source_command(
+            "mpv.exe",
+            "yt-dlp.exe",
+            (url,),
+            playlist_file="playlist.m3u",
+            use_cookies=False,
+        )
+
+        self.assertEqual(command[-1], url)
+        self.assertNotIn("--playlist=playlist.m3u", command)
+
+    def test_multiple_urls_keep_using_the_playlist_manifest(self):
+        urls = (
+            "https://www.bilibili.com/video/BV123",
+            "https://www.bilibili.com/video/BV456",
+        )
+        command = dlpplayer._build_mpv_source_command(
+            "mpv.exe",
+            "yt-dlp.exe",
+            urls,
+            playlist_file="playlist.m3u",
+            use_cookies=False,
+        )
+
+        self.assertEqual(command[-1], "--playlist=playlist.m3u")
+
     def test_builds_mpv_command_with_ipc_server(self):
         ipc_server = r"\\.\pipe\dlpplayer-test"
         command = build_mpv_url_command(
@@ -1142,6 +1200,26 @@ class MpvUrlCommandTests(unittest.TestCase):
         pipe.assert_called_once_with(ipc_server, "r+b", buffering=0)
         pipe().write.assert_called_once_with(
             b'{"command":["loadlist","playlist.m3u","replace"]}\n'
+        )
+
+    def test_loads_single_source_directly_over_ipc(self):
+        self.assertEqual(
+            dlpplayer._build_mpv_load_command(
+                ("https://www.bilibili.com/video/BV123",), Path("playlist.m3u")
+            ),
+            ["loadfile", "https://www.bilibili.com/video/BV123", "replace"],
+        )
+
+    def test_loads_multiple_sources_as_a_playlist_over_ipc(self):
+        self.assertEqual(
+            dlpplayer._build_mpv_load_command(
+                (
+                    "https://www.bilibili.com/video/BV123",
+                    "https://www.bilibili.com/video/BV456",
+                ),
+                Path("playlist.m3u"),
+            ),
+            ["loadlist", "playlist.m3u", "replace"],
         )
 
     def test_builds_mpv_command_with_ordered_youtube_items(self):

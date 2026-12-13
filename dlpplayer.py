@@ -602,6 +602,44 @@ def build_mpv_url_command(
         cookie_browser=cookie_browser,
     )
 
+def _build_mpv_source_command(
+    mpv: str,
+    yt_dlp: str,
+    urls: tuple[str, ...],
+    node_runtime: str | None = None,
+    cookie_profile: str | None = None,
+    use_cookies: bool = True,
+    playlist_file: str | None = None,
+    ipc_server: str | None = None,
+    keep_open: bool = True,
+    cookie_browser: str = COOKIE_BROWSER,
+) -> list[str]:
+    if len(urls) == 1:
+        return build_mpv_url_command(
+            mpv,
+            yt_dlp,
+            urls[0],
+            node_runtime,
+            cookie_profile=cookie_profile,
+            use_cookies=use_cookies,
+            ipc_server=ipc_server,
+            keep_open=keep_open,
+            cookie_browser=cookie_browser,
+        )
+    return _build_mpv_playlist_command(
+        mpv,
+        yt_dlp,
+        urls,
+        node_runtime,
+        cookie_profile,
+        use_cookies,
+        playlist_file=playlist_file,
+        ipc_server=ipc_server,
+        keep_open=keep_open,
+        cookie_browser=cookie_browser,
+    )
+
+
 def _user_session_key() -> str:
     home = str(Path.home())
     if os.name == "nt":
@@ -823,6 +861,14 @@ def _send_mpv_ipc_command(server: str, command: list[object]) -> bool:
         return False
 
 
+def _build_mpv_load_command(
+    targets: tuple[str, ...], playlist_file: Path
+) -> list[object]:
+    if len(targets) == 1:
+        return ["loadfile", targets[0], "replace"]
+    return ["loadlist", str(playlist_file), "replace"]
+
+
 def _send_mpv_ipc_command_retry(
     server: str,
     command: list[object],
@@ -993,13 +1039,13 @@ def _usable_cookie_browser(preferred: str | None = None) -> str | None:
     return None
 
 
-def _configure_mpv_for_youtube(
+def _configure_mpv_for_url(
     server: str,
     yt_dlp: str | None,
-    node_runtime: str | None,
+    node_runtime: str | None = None,
     cookie_browser: str | None = COOKIE_BROWSER,
 ) -> bool:
-    if not yt_dlp or not node_runtime:
+    if not yt_dlp:
         return False
 
     script_options = _mpv_property_value(server, "options/script-opts")
@@ -1013,7 +1059,7 @@ def _configure_mpv_for_youtube(
     else:
         raw_options.pop("cookies-from-browser", None)
     raw_options.pop("js-runtimes", None)
-    if _yt_dlp_supports_js_runtimes(yt_dlp):
+    if node_runtime and _yt_dlp_supports_js_runtimes(yt_dlp):
         raw_options["js-runtimes"] = f"node:{node_runtime}"
 
     for property_name, value in (
@@ -1027,6 +1073,8 @@ def _configure_mpv_for_youtube(
         if response is None or response.get("error") != "success":
             return False
     return True
+
+
 
 
 def _mpv_seconds(value: object) -> float | None:
@@ -3531,20 +3579,20 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
             status.set("Please use a valid HTTP(S) URL.")
             return False
         is_youtube = is_youtube_url(url)
-        yt_dlp = None
         node_runtime = None
-        if is_youtube:
-            try:
-                yt_dlp = resolve_tool(
-                    None, "DLPPLAYER_YTDLP", YTDLP_DEFAULT, "yt-dlp"
-                )
+        try:
+            yt_dlp = resolve_tool(
+                None, "DLPPLAYER_YTDLP", YTDLP_DEFAULT, "yt-dlp"
+            )
+            if is_youtube:
                 node_runtime = resolve_tool(
                     None, "DLPPLAYER_NODE", NODE_DEFAULT, "node"
                 )
-            except (FileNotFoundError, OSError) as error:
-                status.set(f"Could not play URL: {error}")
-                messagebox.showerror("Could not play URL", str(error), parent=root)
-                return False
+        except (FileNotFoundError, OSError) as error:
+            status.set(f"Could not play URL: {error}")
+            messagebox.showerror("Could not play URL", str(error), parent=root)
+            return False
+        if is_youtube:
             if _youtube_playlist_url(url) is None and not browser_prepared:
                 request_id = youtube_playback_request
                 status.set("Checking YouTube browser cookies...")
@@ -3579,26 +3627,24 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
             (current_player is None or current_player.poll() is None)
             and current_player_ipc_server is not None
         ):
-            youtube_configured = True
-            if is_youtube:
-                mpv_available = (
-                    _mpv_property_value(
-                        current_player_ipc_server, "idle-active"
-                    )
-                    is not None
+            mpv_available = (
+                _mpv_property_value(
+                    current_player_ipc_server, "idle-active"
                 )
-                youtube_configured = mpv_available and _configure_mpv_for_youtube(
-                    current_player_ipc_server,
-                    yt_dlp,
-                    node_runtime,
-                    cookie_browser,
+                is not None
+            )
+            mpv_configured = mpv_available and _configure_mpv_for_url(
+                current_player_ipc_server,
+                yt_dlp,
+                node_runtime,
+                cookie_browser,
+            )
+            if mpv_available and not mpv_configured:
+                status.set(
+                    "Could not configure the existing MPV for URL playback."
                 )
-                if mpv_available and not youtube_configured:
-                    status.set(
-                        "Could not configure the existing MPV for YouTube playback."
-                    )
-                    return False
-            if youtube_configured and _load_mpv_content(
+                return False
+            if mpv_configured and _load_mpv_content(
                 current_player_ipc_server, ["loadfile", url, "replace"]
             ):
                 stop_button.configure(state="normal")
@@ -3725,16 +3771,18 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
             return
 
         has_youtube_targets = any(is_youtube_url(target) for target in targets)
+        has_http_targets = any(is_http_url(target) for target in targets)
         yt_dlp = None
         node_runtime = None
-        if has_youtube_targets:
+        if has_http_targets:
             try:
                 yt_dlp = resolve_tool(
                     None, "DLPPLAYER_YTDLP", YTDLP_DEFAULT, "yt-dlp"
                 )
-                node_runtime = resolve_tool(
-                    None, "DLPPLAYER_NODE", NODE_DEFAULT, "node"
-                )
+                if has_youtube_targets:
+                    node_runtime = resolve_tool(
+                        None, "DLPPLAYER_NODE", NODE_DEFAULT, "node"
+                    )
             except (FileNotFoundError, OSError) as error:
                 status.set(f"Could not play playlist: {error}")
                 messagebox.showerror(
@@ -3746,30 +3794,33 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
             (current_player is None or current_player.poll() is None)
             and current_player_ipc_server is not None
         ):
-            youtube_configured = True
-            if has_youtube_targets:
+            mpv_configured = True
+            if has_http_targets:
                 mpv_available = (
                     _mpv_property_value(
                         current_player_ipc_server, "idle-active"
                     )
                     is not None
                 )
-                youtube_configured = mpv_available and _configure_mpv_for_youtube(
+                mpv_configured = mpv_available and _configure_mpv_for_url(
                     current_player_ipc_server,
                     yt_dlp,
-                    node_runtime,
+                    node_runtime if has_youtube_targets else None,
                     _usable_cookie_browser(),
                 )
-                if mpv_available and not youtube_configured:
+                if mpv_available and not mpv_configured:
                     status.set(
-                        "Could not configure the existing MPV for YouTube playback."
+                        "Could not configure the existing MPV for URL playback."
                     )
                     return
             try:
-                _write_mpv_playlist(playlist_manifest_path, episodes)
-                jumped = youtube_configured and _load_mpv_content(
-                    current_player_ipc_server,
-                    ["loadlist", str(playlist_manifest_path), "replace"],
+                load_command = _build_mpv_load_command(
+                    targets, playlist_manifest_path
+                )
+                if len(targets) > 1:
+                    _write_mpv_playlist(playlist_manifest_path, episodes)
+                jumped = mpv_configured and _load_mpv_content(
+                    current_player_ipc_server, load_command
                 )
             except OSError:
                 jumped = False
@@ -3804,14 +3855,15 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
         try:
             mpv = resolve_tool(None, "DLPPLAYER_MPV", MPV_DEFAULT, "mpv")
             ipc_server = _mpv_ipc_server_path()
-            _write_mpv_playlist(playlist_manifest_path, episodes)
-            if any(is_http_url(target) for target in targets):
+            if has_http_targets:
                 if yt_dlp is None:
                     yt_dlp = resolve_tool(
                         None, "DLPPLAYER_YTDLP", YTDLP_DEFAULT, "yt-dlp"
                     )
                 cookie_browser = _usable_cookie_browser()
-                command = _build_mpv_playlist_command(
+                if len(targets) > 1:
+                    _write_mpv_playlist(playlist_manifest_path, episodes)
+                command = _build_mpv_source_command(
                     mpv,
                     yt_dlp,
                     targets,
@@ -3823,6 +3875,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
                     cookie_browser=cookie_browser or COOKIE_BROWSER,
                 )
             else:
+                _write_mpv_playlist(playlist_manifest_path, episodes)
                 command = [
                     mpv,
                     "--pause=no",
