@@ -70,8 +70,8 @@ are read from completed stream manifests. Multi-part Bilibili videos use each
 page's per-part title and duration in the episode list and MPV playlist.
 Use the 💾 button to save the loaded playlist as an M3U file.
 
-The GUI accepts HTTP(S) URLs supported by yt-dlp. You can also paste a link and
-press the play button.
+The GUI accepts HTTP(S) URLs supported by yt-dlp. Pasting a link into the URL
+field starts playback automatically; you can also press the play button.
 
 Single-video URLs play with the same button.
 

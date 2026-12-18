@@ -4317,6 +4317,11 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
     episode_combo.bind("<<ComboboxSelected>>", on_episode_selected)
     play_button.configure(command=play_entry)
     stop_button.configure(command=stop_playback)
+
+    def play_pasted_entry(_event: object) -> None:
+        root.after_idle(play_entry)
+
+    url_entry.bind("<<Paste>>", play_pasted_entry, add="+")
     status_row = ttk.Frame(frame)
     status_row.pack(fill="x", pady=(10, 0))
     status_label = ttk.Label(status_row, anchor="w", justify="left")
