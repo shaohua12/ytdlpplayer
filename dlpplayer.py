@@ -884,9 +884,12 @@ def _send_mpv_ipc_command_retry(
 
 
 def _load_mpv_content(server: str, command: list[object]) -> bool:
-    if not _send_mpv_ipc_command_retry(server, command):
+    response = _mpv_ipc_request(server, command)
+    if response is None or response.get("error") != "success":
         return False
-    return _send_mpv_ipc_command_retry(server, ["set_property", "pause", False])
+    response = _mpv_ipc_request(server, ["set_property", "pause", False])
+    return response is not None and response.get("error") == "success"
+
 
 
 def _mpv_ipc_request(server: str, command: list[object]) -> dict[str, object] | None:

@@ -891,19 +891,36 @@ class MpvIpcServerTests(unittest.TestCase):
 
     def test_replacing_mpv_media_unpauses_after_loading(self):
         with patch.object(
-            dlpplayer, "_send_mpv_ipc_command_retry", return_value=True
-        ) as send:
+            dlpplayer,
+            "_mpv_ipc_request",
+            side_effect=[{"error": "success"}, {"error": "success"}],
+        ) as request:
             loaded = dlpplayer._load_mpv_content(
                 "ipc", ["loadfile", "https://media.example/video", "replace"]
             )
 
         self.assertTrue(loaded)
         self.assertEqual(
-            [item.args[1] for item in send.call_args_list],
+            [item.args[1] for item in request.call_args_list],
             [
                 ["loadfile", "https://media.example/video", "replace"],
                 ["set_property", "pause", False],
             ],
+        )
+
+    def test_rejects_mpv_media_when_load_command_is_not_acknowledged(self):
+        with patch.object(
+            dlpplayer,
+            "_mpv_ipc_request",
+            return_value={"error": "error"},
+        ) as request:
+            loaded = dlpplayer._load_mpv_content(
+                "ipc", ["loadfile", "https://media.example/video", "replace"]
+            )
+
+        self.assertFalse(loaded)
+        request.assert_called_once_with(
+            "ipc", ["loadfile", "https://media.example/video", "replace"]
         )
 
     def test_ipc_command_retries_transient_connection_failures(self):
