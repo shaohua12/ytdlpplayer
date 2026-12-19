@@ -908,6 +908,30 @@ class MpvIpcServerTests(unittest.TestCase):
             ],
         )
 
+    def test_replacing_mpv_playlist_starts_at_its_first_item(self):
+        with patch.object(
+            dlpplayer,
+            "_mpv_ipc_request",
+            side_effect=[
+                {"error": "success"},
+                {"error": "success"},
+                {"error": "success"},
+            ],
+        ) as request:
+            loaded = dlpplayer._load_mpv_content(
+                "ipc", ["loadlist", "playlist.m3u", "replace"]
+            )
+
+        self.assertTrue(loaded)
+        self.assertEqual(
+            [item.args[1] for item in request.call_args_list],
+            [
+                ["loadlist", "playlist.m3u", "replace"],
+                ["set_property", "playlist-pos", 0],
+                ["set_property", "pause", False],
+            ],
+        )
+
     def test_rejects_mpv_media_when_load_command_is_not_acknowledged(self):
         with patch.object(
             dlpplayer,
@@ -952,6 +976,53 @@ class MpvIpcServerTests(unittest.TestCase):
         self.assertFalse(sent)
         self.assertEqual(send.call_count, 2)
         self.assertEqual(sleep.call_count, 1)
+
+
+class MpvStartupRetryTests(unittest.TestCase):
+    def test_retries_failed_startup_at_most_three_times(self):
+        callbacks = []
+
+        def schedule_after(delay, callback):
+            self.assertEqual(delay, dlpplayer.MPV_STARTUP_RETRY_INTERVAL_MS)
+            callbacks.append(callback)
+
+        with (
+            patch.object(dlpplayer, "_mpv_property_value", return_value=None),
+            patch.object(dlpplayer, "_load_mpv_content", return_value=True) as load,
+        ):
+            dlpplayer._schedule_mpv_startup_retry(
+                schedule_after,
+                "ipc",
+                ["loadfile", "https://media.example/video", "replace"],
+                lambda: True,
+            )
+            checks_per_attempt = (
+                dlpplayer.MPV_STARTUP_RETRY_TIMEOUT_MS
+                // dlpplayer.MPV_STARTUP_RETRY_INTERVAL_MS
+            )
+            for _ in range((dlpplayer.MPV_STARTUP_RETRY_LIMIT + 1) * checks_per_attempt):
+                callbacks.pop(0)()
+
+        self.assertEqual(load.call_count, 3)
+        self.assertEqual(callbacks, [])
+
+    def test_stops_retrying_once_playback_position_advances(self):
+        callbacks = []
+
+        with (
+            patch.object(dlpplayer, "_mpv_property_value", return_value=0.25),
+            patch.object(dlpplayer, "_load_mpv_content") as load,
+        ):
+            dlpplayer._schedule_mpv_startup_retry(
+                lambda _delay, callback: callbacks.append(callback),
+                "ipc",
+                ["loadfile", "https://media.example/video", "replace"],
+                lambda: True,
+            )
+            callbacks.pop()()
+
+        load.assert_not_called()
+        self.assertEqual(callbacks, [])
 
 
 class MpvProgressTests(unittest.TestCase):
@@ -1020,6 +1091,18 @@ class MpvProgressTests(unittest.TestCase):
             "Playback stopped; MPV remains open.",
         ):
             self.assertEqual(dlpplayer._status_label_text(status), status)
+
+    def test_pending_youtube_message_overrides_idle_player_status(self):
+        self.assertEqual(
+            dlpplayer._preferred_playback_status(
+                "MPV is ready.", "Checking YouTube browser cookies..."
+            ),
+            "Checking YouTube browser cookies...",
+        )
+        self.assertEqual(
+            dlpplayer._preferred_playback_status("MPV is ready.", None),
+            "MPV is ready.",
+        )
 
     def test_reads_status_from_mpv_properties(self):
         with patch.object(
@@ -1270,6 +1353,7 @@ class MpvUrlCommandTests(unittest.TestCase):
         self.assertEqual(command[-1], "--playlist=playlist.m3u")
         self.assertNotIn(urls[0], command)
         self.assertIn("--ytdl-format=" + VIDEO_FORMAT_DEFAULT, command)
+        self.assertIn("--playlist-start=0", command)
 
     def test_writes_playlist_titles_and_targets_in_order(self):
         episodes = (
@@ -1933,6 +2017,34 @@ class PlaylistEpisodeTests(unittest.TestCase):
         )
         open_page.assert_called_once()
         run.assert_not_called()
+
+    def test_supplied_bilibili_url_starts_at_page_one(self):
+        url = (
+            "https://www.bilibili.com/video/BV1sAm2zCErz?"
+            "trackid=web_pegasus_0.router-web-pegasus-2479516-sm4rx."
+            "1797603819493.617"
+        )
+        html = (
+            '<script>window.__INITIAL_STATE__={"videoData":{"pages":['
+            '{"page":1,"part":"Episode one"},'
+            '{"page":2,"part":"Episode two"},'
+            '{"page":3,"part":"Episode three"}]}};</script>'
+        )
+
+        class FakeResponse(BytesIO):
+            headers = {"Content-Encoding": "identity"}
+
+        with patch(
+            "dlpplayer.urlopen", return_value=FakeResponse(html.encode("utf-8"))
+        ):
+            episodes = dlpplayer.fetch_playlist_episodes("yt-dlp.exe", url)
+
+        self.assertEqual(len(episodes), 3)
+        self.assertEqual(
+            episodes[0].target,
+            "https://www.bilibili.com/video/BV1sAm2zCErz?p=1",
+        )
+        self.assertEqual(dlpplayer._playlist_start_index(url, episodes), 0)
 
     def test_returns_none_for_non_playlist_metadata(self):
         result = SimpleNamespace(

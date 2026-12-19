@@ -58,6 +58,9 @@ BILIBILI_WBI_MIXIN_KEY_ORDER = (
 )
 BILIBILI_VIDEO_METADATA_TIMEOUT = 10
 HLS_METADATA_TIMEOUT = 10
+MPV_STARTUP_RETRY_LIMIT = 3
+MPV_STARTUP_RETRY_INTERVAL_MS = 1000
+MPV_STARTUP_RETRY_TIMEOUT_MS = 10_000
 IDLE_WINDOW_MIN_HEIGHT = 150
 EPISODE_DROPDOWN_MAX_ROWS = 30
 OUTPUT_DEFAULT = Path(__file__).resolve().parent
@@ -572,6 +575,8 @@ def _build_mpv_playlist_command(
         raw_options.append(f"js-runtimes={runtime}")
     if raw_options:
         command.append(f"--ytdl-raw-options={','.join(raw_options)}")
+    if len(urls) > 1 or playlist_file is not None:
+        command.append("--playlist-start=0")
     if playlist_file is None:
         command.extend(urls)
     else:
@@ -887,8 +892,54 @@ def _load_mpv_content(server: str, command: list[object]) -> bool:
     response = _mpv_ipc_request(server, command)
     if response is None or response.get("error") != "success":
         return False
+    if command and command[0] == "loadlist":
+        response = _mpv_ipc_request(server, ["set_property", "playlist-pos", 0])
+        if response is None or response.get("error") != "success":
+            return False
     response = _mpv_ipc_request(server, ["set_property", "pause", False])
     return response is not None and response.get("error") == "success"
+
+
+
+def _schedule_mpv_startup_retry(
+    schedule_after: Callable[[int, Callable[[], None]], object],
+    server: str,
+    command: list[object],
+    is_current: Callable[[], bool],
+    retry_attempt: int = 0,
+) -> None:
+    elapsed_ms = 0
+
+    def check_startup() -> None:
+        nonlocal elapsed_ms
+        if not is_current():
+            return
+        position = _mpv_property_value(server, "time-pos")
+        if (
+            isinstance(position, (int, float))
+            and not isinstance(position, bool)
+            and math.isfinite(position)
+            and position > 0
+        ):
+            return
+
+        elapsed_ms += MPV_STARTUP_RETRY_INTERVAL_MS
+        if elapsed_ms < MPV_STARTUP_RETRY_TIMEOUT_MS:
+            schedule_after(MPV_STARTUP_RETRY_INTERVAL_MS, check_startup)
+            return
+        if retry_attempt >= MPV_STARTUP_RETRY_LIMIT:
+            return
+
+        _load_mpv_content(server, command)
+        _schedule_mpv_startup_retry(
+            schedule_after,
+            server,
+            command,
+            is_current,
+            retry_attempt + 1,
+        )
+
+    schedule_after(MPV_STARTUP_RETRY_INTERVAL_MS, check_startup)
 
 
 
@@ -1205,6 +1256,12 @@ def _is_playback_status_text(status: str) -> bool:
         or status.startswith("Playing | ")
         or status.startswith("Paused | ")
     )
+
+def _preferred_playback_status(
+    playback_status: str, pending_message: str | None
+) -> str:
+    return pending_message if pending_message is not None else playback_status
+
 
 
 def _status_label_text(status: str) -> str:
@@ -3033,6 +3090,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
         tuple[int, str, str, str | None, str | None]
     ] = queue.Queue()
     youtube_playback_request = 0
+    youtube_playback_message: str | None = None
     playlist_results: queue.Queue[
         tuple[int, str, tuple[PlaylistEpisode, ...] | None, str | None]
     ] = queue.Queue()
@@ -3349,6 +3407,35 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
     active_playing_episodes: tuple[PlaylistEpisode, ...] = ()
     active_playlist_position: int | None = None
     active_playlist_offset = 0
+    startup_retry_generation = 0
+
+    def cancel_startup_retry() -> None:
+        nonlocal startup_retry_generation
+        startup_retry_generation += 1
+
+    def cancel_pending_youtube_playback() -> None:
+        nonlocal youtube_playback_request, youtube_playback_message
+        youtube_playback_request += 1
+        youtube_playback_message = None
+
+    def watch_mpv_startup(server: str, command: list[object]) -> None:
+        generation = startup_retry_generation
+        player = current_player
+
+        def is_current() -> bool:
+            return (
+                generation == startup_retry_generation
+                and current_player_ipc_server == server
+                and current_player is player
+                and (player is None or player.poll() is None)
+            )
+
+        _schedule_mpv_startup_retry(
+            root.after,
+            server,
+            command,
+            is_current,
+        )
 
     def stop_current_player() -> None:
         nonlocal current_player, current_player_ipc_server
@@ -3364,8 +3451,8 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
 
     def stop_playback() -> None:
         nonlocal radio_mix_request, radio_mix_url, radio_mix_loading, radio_mix_active
-        nonlocal youtube_playback_request
-        youtube_playback_request += 1
+        cancel_startup_retry()
+        cancel_pending_youtube_playback()
         had_playback = current_player is not None or radio_mix_active
         radio_mix_request += 1
         radio_mix_url = None
@@ -3485,9 +3572,12 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
                 if not idle:
                     update_play_pause_label(ipc_server)
                 status.set(
-                    "Checking URL for playlist episodes..."
-                    if idle and pending_playlist_url is not None
-                    else playback_status
+                    _preferred_playback_status(
+                        "Checking URL for playlist episodes..."
+                        if idle and pending_playlist_url is not None
+                        else playback_status,
+                        youtube_playback_message,
+                    )
                 )
                 root.after(2000, check_player, None)
                 return
@@ -3507,7 +3597,9 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
             clear_video_info()
             stop_button.configure(state="disabled")
             play_button.configure(state="normal")
-            status.set("mpv closed.")
+            status.set(
+                _preferred_playback_status("mpv closed.", youtube_playback_message)
+            )
             return
         if player.poll() is None:
             update_current_episode_info()
@@ -3528,7 +3620,9 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
             play_button.configure(state="normal")
             if not idle:
                 update_play_pause_label(current_player_ipc_server)
-            if idle and pending_playlist_url is not None:
+            if youtube_playback_message is not None:
+                status.set(youtube_playback_message)
+            elif idle and pending_playlist_url is not None:
                 status.set("Checking URL for playlist episodes...")
             elif radio_mix_active and idle:
                 status.set("Mix batch finished; loading the next batch...")
@@ -3572,9 +3666,10 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
         browser_prepared: bool = False,
     ) -> bool:
         nonlocal current_player, current_player_ipc_server, playlist_playing_url
-        nonlocal youtube_playback_request
+        nonlocal youtube_playback_message
+        cancel_startup_retry()
         if not browser_prepared:
-            youtube_playback_request += 1
+            cancel_pending_youtube_playback()
         playlist_playing_url = None
         set_playback_lamp(None)
         clear_video_info()
@@ -3598,7 +3693,8 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
         if is_youtube:
             if _youtube_playlist_url(url) is None and not browser_prepared:
                 request_id = youtube_playback_request
-                status.set("Checking YouTube browser cookies...")
+                youtube_playback_message = "Checking YouTube browser cookies..."
+                status.set(youtube_playback_message)
                 root.update_idletasks()
 
                 def prepare_youtube_playback() -> None:
@@ -3650,6 +3746,9 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
             if mpv_configured and _load_mpv_content(
                 current_player_ipc_server, ["loadfile", url, "replace"]
             ):
+                watch_mpv_startup(
+                    current_player_ipc_server, ["loadfile", url, "replace"]
+                )
                 stop_button.configure(state="normal")
                 set_playback_lamp("playing")
                 if _youtube_playlist_url(url) is None:
@@ -3699,6 +3798,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
             return False
         current_player = player
         current_player_ipc_server = ipc_server
+        watch_mpv_startup(ipc_server, ["loadfile", url, "replace"])
         stop_button.configure(state="normal")
         set_playback_lamp("playing" if player.poll() is None else "stopped")
         if _youtube_playlist_url(url) is None:
@@ -3728,6 +3828,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
         return True
 
     def poll_youtube_playback_results() -> None:
+        nonlocal youtube_playback_message
         while True:
             try:
                 request_id, url, display_url, browser, error_message = (
@@ -3735,13 +3836,14 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
                 )
             except queue.Empty:
                 break
-            if (
-                request_id != youtube_playback_request
-                or extract_http_url(url_entry.get()) != url
-            ):
+            if request_id != youtube_playback_request:
+                continue
+            youtube_playback_message = None
+            if extract_http_url(url_entry.get()) != url:
                 continue
             if error_message is not None:
-                status.set(f"Could not play URL: {error_message}")
+                youtube_playback_message = f"Could not play URL: {error_message}"
+                status.set(youtube_playback_message)
                 continue
             start_playback(
                 url,
@@ -3755,6 +3857,8 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
 
     def start_playlist_playback(display_url: str, start_index: int = 0) -> None:
         nonlocal current_player, current_player_ipc_server, playlist_playing_url
+        cancel_pending_youtube_playback()
+        cancel_startup_retry()
         if not 0 <= start_index < len(playlist_episodes):
             status.set("Choose an episode from the list.")
             return
@@ -3828,6 +3932,8 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
             except OSError:
                 jumped = False
             if jumped:
+                if is_http_url(first_episode.target):
+                    watch_mpv_startup(current_player_ipc_server, load_command)
                 playlist_playing_url = (
                     display_url if is_http_url(display_url) else None
                 )
@@ -3882,6 +3988,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
                 command = [
                     mpv,
                     "--pause=no",
+                    "--playlist-start=0",
                     f"--input-ipc-server={ipc_server}",
                     "--idle=yes",
                     "--force-window=yes",
@@ -3895,6 +4002,11 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
 
         current_player = player
         current_player_ipc_server = ipc_server
+        if is_http_url(first_episode.target):
+            watch_mpv_startup(
+                ipc_server,
+                _build_mpv_load_command(targets, playlist_manifest_path),
+            )
         stop_button.configure(state="normal")
         playlist_playing_url = (
             display_url if is_http_url(display_url) else None
@@ -3979,6 +4091,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
 
     def play_url(url: str) -> None:
         nonlocal pending_playlist_url, playlist_playing_url
+        cancel_pending_youtube_playback()
         if not is_http_url(url):
             clear_playlist_selection()
             status.set("Please use a valid HTTP(S) URL.")
@@ -3998,6 +4111,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
         if pending_playlist_url == url:
             return
 
+        cancel_startup_retry()
         clear_playlist_selection()
         request_id = playlist_request
         pending_playlist_url = url
@@ -4188,6 +4302,8 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
 
     def play_local_files(paths: tuple[Path, ...]) -> None:
         nonlocal current_player, current_player_ipc_server, loaded_playlist_path
+        cancel_pending_youtube_playback()
+        cancel_startup_retry()
         clear_playlist_selection()
         set_playback_lamp(None)
         clear_video_info()
@@ -4257,6 +4373,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
             command = [
                 mpv,
                 "--pause=no",
+                "--playlist-start=0",
                 "--idle=yes",
                 "--force-window=yes",
                 f"--input-ipc-server={ipc_server}",

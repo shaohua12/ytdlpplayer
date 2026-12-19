@@ -71,7 +71,9 @@ page's per-part title and duration in the episode list and MPV playlist.
 Use the 💾 button to save the loaded playlist as an M3U file.
 
 The GUI accepts HTTP(S) URLs supported by yt-dlp. Pasting a link into the URL
-field starts playback automatically; you can also press the play button.
+field starts playback automatically; you can also press the play button. If a
+video's playback position does not advance, DLPPlayer retries loading it up to
+three times, one retry every 10 seconds.
 
 Single-video URLs play with the same button.
 
