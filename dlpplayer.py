@@ -57,6 +57,11 @@ BILIBILI_WBI_MIXIN_KEY_ORDER = (
     22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
 )
 BILIBILI_VIDEO_METADATA_TIMEOUT = 10
+BILIBILI_MPV_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
+)
+BILIBILI_MPV_REFERER = "https://www.bilibili.com/"
 HLS_METADATA_TIMEOUT = 10
 MPV_STARTUP_RETRY_LIMIT = 3
 MPV_STARTUP_RETRY_INTERVAL_MS = 1000
@@ -312,6 +317,18 @@ def is_bilibili_url(url: str) -> bool:
         or host in {"b23.tv", "bilibili.tv"}
         or host.endswith(".bilibili.tv")
     )
+
+
+def _bilibili_mpv_referrer(url: str) -> str:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host == "bilibili.com" or host.endswith(".bilibili.com"):
+        netloc = "www.bilibili.com"
+    elif host == "bilibili.tv" or host.endswith(".bilibili.tv"):
+        netloc = "www.bilibili.tv"
+    else:
+        return BILIBILI_MPV_REFERER
+    return urlunsplit(("https", netloc, parsed.path or "/", "", ""))
 
 
 def is_http_url(url: str) -> bool:
@@ -575,6 +592,14 @@ def _build_mpv_playlist_command(
         raw_options.append(f"js-runtimes={runtime}")
     if raw_options:
         command.append(f"--ytdl-raw-options={','.join(raw_options)}")
+    bilibili_url = next((url for url in urls if is_bilibili_url(url)), None)
+    if bilibili_url is not None:
+        command.extend(
+            [
+                f"--user-agent={BILIBILI_MPV_USER_AGENT}",
+                f"--referrer={_bilibili_mpv_referrer(bilibili_url)}",
+            ]
+        )
     if len(urls) > 1 or playlist_file is not None:
         command.append("--playlist-start=0")
     if playlist_file is None:
@@ -1098,6 +1123,7 @@ def _configure_mpv_for_url(
     yt_dlp: str | None,
     node_runtime: str | None = None,
     cookie_browser: str | None = COOKIE_BROWSER,
+    bilibili_url: str | None = None,
 ) -> bool:
     if not yt_dlp:
         return False
@@ -1120,6 +1146,14 @@ def _configure_mpv_for_url(
         ("options/script-opts", script_options),
         ("options/ytdl-format", VIDEO_FORMAT_DEFAULT),
         ("options/ytdl-raw-options", raw_options),
+        (
+            "options/user-agent",
+            BILIBILI_MPV_USER_AGENT if bilibili_url else "",
+        ),
+        (
+            "options/referrer",
+            _bilibili_mpv_referrer(bilibili_url) if bilibili_url else "",
+        ),
     ):
         response = _mpv_ipc_request(
             server, ["set_property", property_name, value]
@@ -3737,6 +3771,7 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
                 yt_dlp,
                 node_runtime,
                 cookie_browser,
+                bilibili_url=url if is_bilibili_url(url) else None,
             )
             if mpv_available and not mpv_configured:
                 status.set(
@@ -3914,6 +3949,10 @@ def launch_gui(_args: argparse.Namespace | None = None) -> int:
                     yt_dlp,
                     node_runtime if has_youtube_targets else None,
                     _usable_cookie_browser(),
+                    bilibili_url=next(
+                        (target for target in targets if is_bilibili_url(target)),
+                        None,
+                    ),
                 )
                 if mpv_available and not mpv_configured:
                     status.set(

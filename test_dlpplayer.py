@@ -452,6 +452,39 @@ class YtDlpRuntimeCompatibilityTests(unittest.TestCase):
             options["options/ytdl-raw-options"],
             {"cookies-from-browser": "firefox"},
         )
+        self.assertEqual(options["options/user-agent"], "")
+        self.assertEqual(options["options/referrer"], "")
+
+    def test_reconfigures_existing_mpv_for_bilibili_headers(self):
+        with patch.object(
+            dlpplayer,
+            "_mpv_property_value",
+            side_effect=[{}, {}],
+        ):
+            with patch.object(
+                dlpplayer,
+                "_mpv_ipc_request",
+                return_value={"error": "success"},
+            ) as request:
+                configured = dlpplayer._configure_mpv_for_url(
+                    r"\\.\pipe\test",
+                    "yt-dlp.exe",
+                    cookie_browser=None,
+                    bilibili_url="https://www.bilibili.com/video/BV123",
+                )
+
+        self.assertTrue(configured)
+        options = {
+            call.args[1][1]: call.args[1][2]
+            for call in request.call_args_list
+        }
+        self.assertEqual(
+            options["options/user-agent"], dlpplayer.BILIBILI_MPV_USER_AGENT
+        )
+        self.assertEqual(
+            options["options/referrer"],
+            "https://www.bilibili.com/video/BV123",
+        )
 
     def test_newer_ytdlp_keeps_supported_runtime_option(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -476,6 +509,7 @@ class DownloadCommandTests(unittest.TestCase):
                 Path(temp_dir),
                 "https://www.bilibili.com/video/BV123",
                 result_file="result.txt",
+                cookie_browser="chrome",
             )
 
         self.assertIn("--cookies-from-browser", command)
@@ -503,6 +537,7 @@ class DownloadCommandTests(unittest.TestCase):
             Path("downloads"),
             "https://www.bilibili.com/video/BV123",
             cookie_profile="Profile 1",
+            cookie_browser="chrome",
         )
         cookie_index = command.index("--cookies-from-browser")
         self.assertEqual(command[cookie_index + 1], "chrome:Profile 1")
@@ -848,7 +883,7 @@ class CookieBrowserDetectionTests(unittest.TestCase):
                 dlpplayer._usable_cookie_browser("brave"), "chrome"
             )
 
-    def test_mpv_config_removes_cookies_when_no_browser_is_usable(self):
+    def test_mpv_url_config_removes_cookies_when_no_browser_is_usable(self):
         with patch.object(
             dlpplayer,
             "_mpv_property_value",
@@ -862,7 +897,7 @@ class CookieBrowserDetectionTests(unittest.TestCase):
                 "_mpv_ipc_request",
                 return_value={"error": "success"},
             ) as request:
-                configured = dlpplayer._configure_mpv_for_youtube(
+                configured = dlpplayer._configure_mpv_for_url(
                     r"\\.\pipe\test", "yt-dlp.exe", "node.exe", None
                 )
 
@@ -1219,6 +1254,31 @@ class MpvUrlCommandTests(unittest.TestCase):
         self.assertEqual(command[-1], url)
         self.assertIn(f"--ytdl-format={VIDEO_FORMAT_DEFAULT}", command)
         self.assertFalse(any("js-runtimes" in item for item in command))
+        self.assertNotIn("--user-agent=Mozilla/5.0", command)
+        self.assertNotIn("--referrer=https://www.bilibili.com/", command)
+
+    def test_bilibili_mpv_commands_include_required_http_headers(self):
+        url = "https://www.bilibili.com/video/BV123?trackid=web_pegasus"
+        command = build_mpv_url_command(
+            "mpv.exe", "yt-dlp.exe", url, use_cookies=False
+        )
+        playlist_command = dlpplayer._build_mpv_playlist_command(
+            "mpv.exe",
+            "yt-dlp.exe",
+            (url, "https://www.bilibili.com/video/BV456"),
+            use_cookies=False,
+            playlist_file="episodes.m3u",
+        )
+
+        for mpv_command in (command, playlist_command):
+            self.assertIn(
+                f"--user-agent={dlpplayer.BILIBILI_MPV_USER_AGENT}",
+                mpv_command,
+            )
+            self.assertIn(
+                "--referrer=https://www.bilibili.com/video/BV123",
+                mpv_command,
+            )
 
     def test_single_url_uses_direct_mpv_input_even_with_playlist_manifest(self):
         url = "https://www.bilibili.com/video/BV123"
@@ -1328,12 +1388,16 @@ class MpvUrlCommandTests(unittest.TestCase):
             "https://www.youtube.com/watch?v=second",
         )
         command = dlpplayer._build_mpv_playlist_command(
-            "mpv.exe", "yt-dlp.exe", urls, node_runtime="node.exe"
+            "mpv.exe",
+            "yt-dlp.exe",
+            urls,
+            node_runtime="node.exe",
+            cookie_browser=dlpplayer.COOKIE_BROWSER,
         )
 
         self.assertEqual(command[-2:], list(urls))
         self.assertIn(
-            "--ytdl-raw-options=cookies-from-browser=chrome,js-runtimes=node:node.exe",
+            f"--ytdl-raw-options=cookies-from-browser={dlpplayer.COOKIE_BROWSER},js-runtimes=node:node.exe",
             command,
         )
 
@@ -1647,7 +1711,7 @@ class VideoInfoCommandTests(unittest.TestCase):
         self.assertIn("--write-comments", command)
         self.assertEqual(comments, (dlpplayer.VideoComment("Top", 8, None),))
 
-    def test_video_info_retries_with_edge_cookies(self):
+    def test_video_info_retries_with_next_cookie_browser(self):
         failure = SimpleNamespace(returncode=1, stderr="Chrome cookies unavailable")
         success = SimpleNamespace(
             returncode=0,
@@ -1665,12 +1729,21 @@ class VideoInfoCommandTests(unittest.TestCase):
                 "yt-dlp.exe", "https://www.youtube.com/watch?v=video"
             )
         self.assertEqual(info.title, "Video")
+        configured_browser = dlpplayer.COOKIE_BROWSER
+        configured_browser_name = dlpplayer._cookie_browser_name(
+            configured_browser
+        )
+        fallback_browser = next(
+            browser
+            for browser in dlpplayer.YTDLP_COOKIE_BROWSER_ORDER
+            if browser != configured_browser_name
+        )
         self.assertEqual(
             [
                 call.args[0][call.args[0].index("--cookies-from-browser") + 1]
                 for call in run.call_args_list
             ],
-            ["chrome", "edge"],
+            [configured_browser, fallback_browser],
         )
 
     def test_comment_timeout_does_not_invalidate_video_information(self):
