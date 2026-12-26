@@ -596,6 +596,7 @@ def _build_mpv_playlist_command(
     if bilibili_url is not None:
         command.extend(
             [
+                "--hwdec=no",
                 f"--user-agent={BILIBILI_MPV_USER_AGENT}",
                 f"--referrer={_bilibili_mpv_referrer(bilibili_url)}",
             ]

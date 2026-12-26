@@ -1279,6 +1279,7 @@ class MpvUrlCommandTests(unittest.TestCase):
                 "--referrer=https://www.bilibili.com/video/BV123",
                 mpv_command,
             )
+            self.assertIn("--hwdec=no", mpv_command)
 
     def test_single_url_uses_direct_mpv_input_even_with_playlist_manifest(self):
         url = "https://www.bilibili.com/video/BV123"
